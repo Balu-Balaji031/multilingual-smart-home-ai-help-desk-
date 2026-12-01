@@ -8,20 +8,19 @@ from app.core.config import settings
 # Or explicit FIREBASE_PROJECT_ID for local dev without writing if no creds
 def init_firebase():
     if not firebase_admin._apps:
+        project_id = settings.FIREBASE_PROJECT_ID or os.getenv("GOOGLE_CLOUD_PROJECT")
+        options = {"projectId": project_id} if project_id else None
         try:
-            # First try default initialization (relies on GOOGLE_APPLICATION_CREDENTIALS)
-            firebase_admin.initialize_app()
+            firebase_admin.initialize_app(options=options)
             print("Firebase Admin initialized with default credentials.")
         except Exception as e:
             print(f"Default Firebase initialization failed: {e}. Trying project_id fallback...")
             # Fallback for verifying tokens locally if no credentials are provided
             # Note: This allows token verification but won't allow writing to Firestore
-            if settings.FIREBASE_PROJECT_ID:
+            if project_id:
                 cred = credentials.ApplicationDefault() if 'GOOGLE_APPLICATION_CREDENTIALS' in os.environ else None
-                firebase_admin.initialize_app(cred, {
-                    'projectId': settings.FIREBASE_PROJECT_ID
-                })
-                print(f"Firebase Admin initialized with project_id: {settings.FIREBASE_PROJECT_ID}")
+                firebase_admin.initialize_app(cred, options or {"projectId": project_id})
+                print(f"Firebase Admin initialized with project_id: {project_id}")
             else:
                 print("WARNING: Firebase Admin could not be initialized securely. Firestore access will fail.")
 
