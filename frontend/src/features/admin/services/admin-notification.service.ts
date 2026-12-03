@@ -80,15 +80,6 @@ async function getAdminUser() {
   return user;
 }
 
-function eventTimeMillis(value: unknown): number {
-  if (value && typeof value === 'object' && 'toMillis' in value && typeof value.toMillis === 'function') {
-    return value.toMillis();
-  }
-  const time = typeof value === 'string' ? new Date(value).getTime() : Number.NaN;
-  if (!Number.isFinite(time)) throw new Error('Notification event timestamp is unavailable.');
-  return time;
-}
-
 export const adminNotificationService = {
   async subscribe(
     onUpdate: (notifications: AdminNotification[]) => void,
@@ -174,11 +165,13 @@ export const adminNotificationService = {
       message = 'A technician has passed assessment and is ready for final approval.';
     }
 
-    const eventKey = eventTimeMillis(eventTimestamp);
+    const assessmentId = typeof assessment?.assessmentId === 'string'
+      ? assessment.assessmentId
+      : `${sourceUserId}_${category === 'ASSESSMENT_UPDATE' ? application?.status : assessment?.result}`;
     const admins = await getDocs(query(collection(db, 'users'), where('role', '==', 'admin')));
     await Promise.all(admins.docs.map(async (admin) => {
       const recipientUid = admin.id;
-      const notificationId = `admin_${category}_${sourceUserId}_${eventKey}_${recipientUid}`;
+      const notificationId = `admin_${category}_${sourceUserId}_${assessmentId}_${recipientUid}`;
       const profileRef = doc(db, 'users', recipientUid);
       const notificationRef = doc(db, 'notifications', notificationId);
       await runTransaction(db, async (transaction) => {

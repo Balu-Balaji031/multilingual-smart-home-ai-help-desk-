@@ -16,6 +16,7 @@ import {
   getDoc,
   getDocs,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -96,6 +97,7 @@ export interface TechnicianApplication {
 }
 
 export interface TechnicianAssessment {
+  assessmentId?: string;
   centerId: string;
   centerName: string;
   centerAddress: string;
@@ -108,6 +110,8 @@ export interface TechnicianAssessment {
   result?: 'PASS' | 'FAIL' | null;
   assignedAt?: unknown;
   evaluatedAt?: unknown;
+  scheduleHistory?: Array<Record<string, unknown>>;
+  evaluationHistory?: Array<Record<string, unknown>>;
 }
 
 export interface UserProfile {
@@ -368,20 +372,69 @@ export const authService = {
   async assignTechnicianAssessment(
     uid: string,
     assessment: Omit<TechnicianAssessment, 'score' | 'evaluationNotes' | 'result' | 'assignedAt' | 'evaluatedAt'>,
-  ): Promise<void> {
-    await updateDoc(doc(db, 'users', uid), {
-      'application.status': 'ASSESSMENT_SCHEDULED',
-      'application.assessment': {
-        ...assessment,
-        score: null,
-        evaluationNotes: null,
-        result: null,
-        assignedAt: serverTimestamp(),
-        evaluatedAt: null,
-      },
-      'application.updatedAt': serverTimestamp(),
+  ): Promise<boolean> {
+    const changed = await runTransaction(db, async (transaction) => {
+      const technicianRef = doc(db, 'users', uid);
+      const snapshot = await transaction.get(technicianRef);
+      if (!snapshot.exists()) throw new AuthFlowError('assessment/technician-not-found', 'The technician record could not be found.');
+
+      const technician = snapshot.data() as UserProfile;
+      if (technician.role !== 'technician') {
+        throw new AuthFlowError('assessment/invalid-technician', 'The selected account is not a technician.');
+      }
+      const application = technician.application;
+      if (application?.status !== 'APPROVED_FOR_ASSESSMENT'
+        && application?.status !== 'ASSESSMENT_SCHEDULED') {
+        throw new AuthFlowError('assessment/invalid-status', 'This technician is not eligible for assessment scheduling.');
+      }
+
+      const existing = application.assessment;
+      const isDuplicate = existing
+        && existing.centerId === assessment.centerId
+        && existing.specializationTrack === assessment.specializationTrack
+        && existing.assessmentDate === assessment.assessmentDate
+        && existing.assessmentTime === assessment.assessmentTime
+        && existing.instructions === assessment.instructions;
+      if (isDuplicate) return false;
+
+      const assessmentId = existing?.assessmentId || crypto.randomUUID();
+      const scheduleHistory = Array.isArray(existing?.scheduleHistory) ? existing.scheduleHistory : [];
+      transaction.update(technicianRef, {
+        'application.status': 'ASSESSMENT_SCHEDULED',
+        'application.assessment': {
+          ...existing,
+          ...assessment,
+          assessmentId,
+          score: null,
+          evaluationNotes: null,
+          result: null,
+          assignedAt: serverTimestamp(),
+          evaluatedAt: null,
+          scheduleHistory: [
+            ...scheduleHistory,
+            {
+              assessmentId,
+              centerId: assessment.centerId,
+              centerName: assessment.centerName,
+              specializationTrack: assessment.specializationTrack,
+              assessmentDate: assessment.assessmentDate,
+              assessmentTime: assessment.assessmentTime,
+              scheduledAt: new Date().toISOString(),
+            },
+          ],
+        },
+        'application.updatedAt': serverTimestamp(),
+      });
+      return true;
     });
-    await adminNotificationService.createWorkflowNotifications('ASSESSMENT_UPDATE', uid);
+    if (changed) {
+      try {
+        await adminNotificationService.createWorkflowNotifications('ASSESSMENT_UPDATE', uid);
+      } catch (notificationError) {
+        console.warn('Assessment saved, but workflow notification could not be created.', notificationError);
+      }
+    }
+    return changed;
   },
 
   async evaluateTechnicianAssessment(
@@ -390,17 +443,57 @@ export const authService = {
     evaluationNotes: string,
     result: 'PASS' | 'FAIL',
   ): Promise<void> {
-    await updateDoc(doc(db, 'users', uid), {
-      'application.status': 'ASSESSMENT_COMPLETED',
-      'application.assessment.score': score,
-      'application.assessment.evaluationNotes': evaluationNotes,
-      'application.assessment.result': result,
-      'application.assessment.evaluatedAt': serverTimestamp(),
-      'application.updatedAt': serverTimestamp(),
+    await runTransaction(db, async (transaction) => {
+      const technicianRef = doc(db, 'users', uid);
+      const snapshot = await transaction.get(technicianRef);
+      if (!snapshot.exists()) throw new AuthFlowError('assessment/technician-not-found', 'The technician record could not be found.');
+
+      const technician = snapshot.data() as UserProfile;
+      if (technician.role !== 'technician') {
+        throw new AuthFlowError('assessment/invalid-technician', 'The selected account is not a technician.');
+      }
+      const application = technician.application;
+      if (application?.status !== 'ASSESSMENT_SCHEDULED'
+        || !application.assessment) {
+        throw new AuthFlowError('assessment/not-scheduled', 'A scheduled assessment must exist before a result can be saved.');
+      }
+      if (!Number.isInteger(score) || score < 0 || score > 100) {
+        throw new AuthFlowError('assessment/invalid-score', 'Score must be a whole number between 0 and 100.');
+      }
+      if (!evaluationNotes.trim()) {
+        throw new AuthFlowError('assessment/invalid-notes', 'Evaluation notes are required.');
+      }
+
+      const existing = application.assessment;
+      const assessmentId = existing.assessmentId || crypto.randomUUID();
+      const evaluationHistory = Array.isArray(existing.evaluationHistory) ? existing.evaluationHistory : [];
+      transaction.update(technicianRef, {
+        'application.status': 'ASSESSMENT_COMPLETED',
+        'application.assessment.assessmentId': assessmentId,
+        'application.assessment.score': score,
+        'application.assessment.evaluationNotes': evaluationNotes.trim(),
+        'application.assessment.result': result,
+        'application.assessment.evaluatedAt': serverTimestamp(),
+        'application.assessment.evaluationHistory': [
+          ...evaluationHistory,
+          {
+            assessmentId,
+            score,
+            evaluationNotes: evaluationNotes.trim(),
+            result,
+            evaluatedAt: new Date().toISOString(),
+          },
+        ],
+        'application.updatedAt': serverTimestamp(),
+      });
     });
-    await adminNotificationService.createWorkflowNotifications('ASSESSMENT_UPDATE', uid);
-    if (result === 'PASS') {
-      await adminNotificationService.createWorkflowNotifications('FINAL_APPROVAL_REQUIRED', uid);
+    try {
+      await adminNotificationService.createWorkflowNotifications('ASSESSMENT_UPDATE', uid);
+      if (result === 'PASS') {
+        await adminNotificationService.createWorkflowNotifications('FINAL_APPROVAL_REQUIRED', uid);
+      }
+    } catch (notificationError) {
+      console.warn('Assessment result saved, but workflow notification could not be created.', notificationError);
     }
   },
 

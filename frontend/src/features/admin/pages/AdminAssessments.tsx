@@ -6,6 +6,22 @@ import { Input } from '../../../components/ui/Input';
 import { authService } from '../../auth/services/auth.service';
 import type { UserProfile } from '../../auth/services/auth.service';
 
+function getOperationError(error: unknown, fallback: string): string {
+  if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
+    if (error.code === 'permission-denied') {
+      return 'Firebase denied this update. Confirm the signed-in account has the admin role and the Firestore rules allow application updates.';
+    }
+    if (error.code === 'unauthenticated') {
+      return 'Your admin session has expired. Sign in again and retry.';
+    }
+    if (error.code === 'not-found') {
+      return 'The technician or assessment record could not be found.';
+    }
+  }
+  if (error instanceof Error && error.message.trim()) return error.message;
+  return fallback;
+}
+
 const DEFAULT_INSTRUCTIONS = 'Bring required hand tools, multimeter, and arrive 15 minutes early.';
 
 const ASSESSMENT_CENTERS = [
@@ -106,7 +122,7 @@ export default function AdminAssessments() {
     setSaving(true);
     setError('');
     try {
-      await authService.assignTechnicianAssessment(selected.uid, {
+      const changed = await authService.assignTechnicianAssessment(selected.uid, {
         centerId: selectedCenter.centerId,
         centerName: selectedCenter.centerName,
         centerAddress: selectedCenter.address,
@@ -117,11 +133,11 @@ export default function AdminAssessments() {
       });
       setSelected(null);
       setModalMode(null);
-      setMessage('Assessment scheduled successfully.');
+      setMessage(changed ? 'Assessment scheduled successfully.' : 'This assessment schedule is already up to date.');
       await loadTechnicians();
     } catch (saveError) {
       console.error(saveError);
-      setError('Unable to schedule this assessment.');
+      setError(getOperationError(saveError, 'Unable to schedule this assessment.'));
     } finally {
       setSaving(false);
     }
@@ -158,7 +174,7 @@ export default function AdminAssessments() {
       await loadTechnicians();
     } catch (saveError) {
       console.error(saveError);
-      setError('Unable to save the assessment result.');
+      setError(getOperationError(saveError, 'Unable to save the assessment result.'));
     } finally {
       setSaving(false);
     }
